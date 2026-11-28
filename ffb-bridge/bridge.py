@@ -14,6 +14,10 @@ Simagic など一般的な FFB ハンコンで動く。
   - 出力は --max（既定 0.8）で頭打ち
   - 1 ティックあたりの変化量を制限（ダイレクトドライブで急に振られないように）
   - ゲームから 0.25 秒指示が来なければ力を 0 にする（ウォッチドッグ）
+
+止まっていた指示が再開したとき（乗り物に乗り直したときなど）は、エフェクトを動かし直す。ほかのソフト
+（ブラウザの WebHID・メーカーのツールなど）がハンコンへ「全エフェクト停止」を送ると、DirectInput の
+エフェクトは止まったままになり、力の値を書き換えても動き出さないため
   - 許可した Origin（ゲームの URL）からの接続だけを受け付ける
 
 使い方:  start.bat をダブルクリック（初回は依存パッケージを自動で入れる）
@@ -185,6 +189,9 @@ class MockHaptic:
             self.last_print = now
             print(f"[mock] constant={c:+.2f} damper={d:.2f} spring={s:.2f} rumble={r:.2f}@{hz}Hz")
 
+    def restart(self):
+        print("[mock] エフェクトを動かし直します")
+
     def close(self):
         pass
 
@@ -275,6 +282,15 @@ class SDLHaptic:
             e.periodic.period = int(period)
         self.sdl2.SDL_HapticUpdateEffect(self.h, self.ids[kind], ctypes.byref(e))
 
+    def restart(self):
+        """エフェクトを動かし直す（ほかのソフトに止められていても、また力が出るように）。
+        次の apply で、すべての値を送り直す"""
+        s = self.sdl2
+        for kind, eid in self.ids.items():
+            if s.SDL_HapticRunEffect(self.h, eid, s.SDL_HAPTIC_INFINITY) < 0:
+                print(f"  ! {kind} を動かし直せません: {s.SDL_GetError().decode()}")
+        self.state = {}
+
     def apply(self, c, d, s, r, hz):
         self._update("constant", round(c, 3))
         self._update("damper", round(d, 3))
@@ -303,6 +319,7 @@ class Bridge:
         self.last_msg = 0.0
         self.test_until = 0.0
         self.test = None
+        self.active = False  # ゲームの指示（またはテスト）で力を出しているか
         self.clients = set()
         self.input_clients = set()
         self.joysticks = {}  # instance id -> (handle, name)
@@ -373,6 +390,7 @@ class Bridge:
             except RuntimeError as e:
                 self.error = str(e)
                 continue
+            self.active = False
             pick["features"] = self.dev.features
             self.error = None
             print(f"  FFB デバイス: {self.dev.name}  対応: {', '.join(self.dev.features)}")
@@ -508,6 +526,11 @@ class Bridge:
             return
         now = time.monotonic()
         mx = self.args.max
+        active = (now < self.test_until and self.test) or now - self.last_msg < WATCHDOG
+        if active and not self.active:
+            # 止まっていた指示が再開した：エフェクトを動かし直す
+            self.dev.restart()
+        self.active = bool(active)
         if now < self.test_until and self.test:
             g = self.test_gain * mx
             phase = (self.test_until - now)
